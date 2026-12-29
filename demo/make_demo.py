@@ -41,6 +41,10 @@ env = {**os.environ, "XDG_CONFIG_HOME": str(tmp / "conf"), "PASTEWAY_BIND": "127
        "PASTEWAY_PORT": str(PORT), "PASTEWAY_DEMO_DIR": str(tmp), "PATH": f"{FAKE}:{os.environ['PATH']}"}
 (tmp / "hist").write_text("".join(f"{len(SAMPLE) - i}\t{t}\n" for i, t in enumerate(SAMPLE)))
 (tmp / "clip").write_text(SAMPLE[0])
+(tmp / "cliptype").write_text("text/plain\n")
+(tmp / "run").mkdir(mode=0o700)
+(tmp / "report.pdf").write_bytes(b"%PDF-1.4 sample " + b"x" * 90_000)
+env["XDG_RUNTIME_DIR"] = str(tmp / "run")  # where `pasteway send` queues files
 subprocess.run([BIN, "init"], env=env, check=True, capture_output=True)
 token = (tmp / "conf/pasteway/token").read_text().strip()
 daemon = subprocess.Popen([BIN, "serve"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -91,8 +95,12 @@ with sync_playwright() as p:
     pg = ctx.new_page()
     lp = b.new_page(viewport={"width": 600, "height": 760})
 
+    def laptop_copy(text):
+        lines.append(("cmd", f'echo -n "{text}" | wl-copy'))
+        subprocess.run([str(FAKE / "wl-copy")], input=text.encode(), env=env, check=True)
+
     def snap(caption, secs):
-        lp.set_content(laptop_html(lines))
+        lp.set_content(laptop_html(lines[-9:]))  # the terminal shows its last lines
         lp.wait_for_timeout(150)
         frames.append((compose(Image.open(BytesIO(lp.screenshot())), Image.open(BytesIO(pg.screenshot())), caption), secs))
 
@@ -101,14 +109,18 @@ with sync_playwright() as p:
     snap("pasteway runs on the laptop. The phone shows the same history as clipmenu.", 3)
 
     cmd = "journalctl --user -u pasteway -f"
-    lines += [("cmd", f'echo -n "{cmd}" | wl-copy')]
-    subprocess.run([str(FAKE / "wl-copy")], input=cmd.encode(), env=env, check=True)
+    laptop_copy(cmd)
     pg.wait_for_function(f"document.getElementById('box').value===`{cmd}` && document.querySelectorAll('#list li').length===6", timeout=10000)
     snap("Copy on the laptop: the phone receives it and copies it to its own clipboard.", 3.5)
 
     pg.fill("#q", "gh")
     snap("Search the history on the phone. Letters in order, matches highlighted.", 3)
     pg.fill("#q", "")
+
+    link = "https://github.com/example/repo/pull/43"
+    laptop_copy(link)
+    pg.wait_for_function(f"document.getElementById('box').value==='{link}' && document.querySelectorAll('#list li').length===7", timeout=10000)
+    snap("A copied link gets an Open link button.", 3.5)
 
     pg.evaluate("navigator.clipboard.writeText('meet at 5pm?')")
     pg.click("#paste")
@@ -117,14 +129,30 @@ with sync_playwright() as p:
     lines += [("cmd", "wl-paste"), ("out", (tmp / "clip").read_text())]
     snap("Paste & send on the phone: the text lands in the laptop clipboard.", 3.5)
 
-    pg.click("#pull")
-    pg.wait_for_function("document.getElementById('msg').textContent.startsWith('Pulled')")
-    snap("Pull refreshes the list and copies the newest entry.", 3)
+    lines.append(("cmd", "pasteway send report.pdf"))
+    out = subprocess.run([str(BIN), "send", "report.pdf"], cwd=tmp, env=env, check=True, capture_output=True, text=True).stdout.strip()
+    lines.append(("out", out))
+    pg.wait_for_function("document.querySelectorAll('#files li').length===1", timeout=10000)
+    snap("pasteway send queues a file. It shows up on the phone at once, ready to download.", 3.5)
+
+    png = Image.new("RGB", (64, 64), (111, 224, 156))
+    buf = BytesIO()
+    png.save(buf, "PNG")
+    import base64
+    pg.evaluate("""async b64 => { const bin = atob(b64); const u = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+      await navigator.clipboard.write([new ClipboardItem({'image/png': new Blob([u], {type: 'image/png'})})]); }""",
+                base64.b64encode(buf.getvalue()).decode())
+    pg.click("#paste")
+    pg.wait_for_function("document.getElementById('msg').textContent.startsWith('Sent image')")
+    time.sleep(0.4)
+    lines += [("cmd", "wl-paste --list-types"), ("out", (tmp / "cliptype").read_text().strip())]
+    snap("Paste & send also sends an image. The laptop clipboard gets it and clipmenu keeps it.", 4)
     b.close()
 
 daemon.terminate()
 shutil.rmtree(tmp, ignore_errors=True)
 
-pal = [f.convert("RGB").quantize(colors=48, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for f, _ in frames]
+pal = [f.convert("RGB").quantize(colors=64, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for f, _ in frames]
 pal[0].save(OUT, save_all=True, append_images=pal[1:], duration=[int(s * 1000) for _, s in frames], loop=0, optimize=True, disposal=2)
 print(f"wrote {OUT} ({OUT.stat().st_size // 1024} KB, {len(frames)} frames)")

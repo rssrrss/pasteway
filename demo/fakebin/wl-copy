@@ -1,6 +1,13 @@
 #!/bin/sh
-# stand-in for wl-copy: sets the clipboard and records it in the demo history
-D="$PASTEWAY_DEMO_DIR"; t=$(cat)
-printf '%s' "$t" > "$D/clip"
+# stand-in for wl-copy: sets the clipboard and records it in the demo history, like cliphist would
+D="$PASTEWAY_DEMO_DIR"; type=text/plain; [ "$1" = "--type" ] && type=$2
+cat > "$D/clip.new"
 id=$(( $(head -1 "$D/hist" | cut -f1) + 1 ))
-{ printf '%s\t%s\n' "$id" "$t"; cat "$D/hist"; } > "$D/hist.new"; mv "$D/hist.new" "$D/hist"
+case "$type" in
+image/*)
+  kb=$(( ($(wc -c < "$D/clip.new") + 1023) / 1024 )); line="[[ binary data ${kb} KiB ${type#image/} ]]"
+  echo "$type" > "$D/cliptype"; rm "$D/clip.new";;
+*)
+  mv "$D/clip.new" "$D/clip"; echo text/plain > "$D/cliptype"; line=$(cat "$D/clip");;
+esac
+{ printf '%s\t%s\n' "$id" "$line"; cat "$D/hist"; } > "$D/hist.new"; mv "$D/hist.new" "$D/hist"

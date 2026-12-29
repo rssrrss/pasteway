@@ -81,7 +81,7 @@
 
   .head { display: flex; justify-content: space-between; align-items: baseline; }
   #count { color: var(--muted); font: 14px var(--mono); }
-  #empty { margin: 4px 0; padding: 16px 12px; color: var(--muted); border: 1px dashed var(--edge); border-radius: var(--r); }
+  .empty, #empty { margin: 4px 0; padding: 16px 12px; color: var(--muted); border: 1px dashed var(--edge); border-radius: var(--r); }
 
   ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
   li {
@@ -89,11 +89,11 @@
     background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 3px;
   }
   button.txt {
-    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
-    width: 100%; min-height: 48px; padding: 10px 10px; text-align: left; border: 0; background: transparent;
+    display: block; width: 100%; min-height: 48px; padding: 10px; text-align: left; border: 0; background: transparent;
     font: 14px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
   }
-  button.txt[aria-expanded="true"] { display: block; -webkit-line-clamp: unset; overflow: visible; }
+  button.txt span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+  button.txt[aria-expanded="true"] span { display: block; -webkit-line-clamp: unset; overflow: visible; }
   button.txt:hover:not(:disabled) { background: transparent; }
   .row-actions { display: flex; gap: 8px; }
   button.ic { width: 48px; padding: 0; display: grid; place-items: center; }
@@ -101,6 +101,19 @@
   button.del { color: var(--danger); }
   button.del.armed { width: auto; padding: 0 12px; border-color: var(--danger); font-size: 14px; }
 
+  .main { min-width: 0; }
+  .fname { display: block; padding: 10px 10px 0; font: 14px/1.45 var(--mono); overflow-wrap: anywhere; }
+  .fmeta { display: block; padding: 0 10px 10px; color: var(--muted); font-size: 13px; }
+  a.open {
+    display: inline-flex; align-items: center; gap: 8px; min-height: 44px; margin: 0 0 4px 10px; padding: 0 14px;
+    font: 500 14px var(--sans); color: var(--accent); text-decoration: none;
+    border: 1px solid var(--edge); border-radius: var(--r);
+  }
+  a.open svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: square; stroke-linejoin: miter; }
+  a.open:hover { background: var(--surface); }
+  a.open:active { background: var(--line); }
+  #open-box { display: flex; justify-content: center; margin: 0; min-height: 48px; font-size: 16px; }
+  #open-box[hidden] { display: none; }
   mark { background: var(--accent); color: var(--on-accent); border-radius: 2px; }
 </style>
 </head>
@@ -114,12 +127,19 @@
   <section aria-labelledby="l-box">
     <label for="box" id="l-box">Clipboard text</label>
     <textarea id="box" spellcheck="false" autocomplete="off"></textarea>
+    <a id="open-box" class="open" href="#" target="_blank" rel="noopener noreferrer" hidden>Open link</a>
     <div class="actions">
       <button id="pull" class="primary" type="button">Pull from laptop</button>
       <button id="paste" type="button">Paste &amp; send</button>
       <button id="send" type="button">Send text</button>
     </div>
     <p id="msg" role="status" aria-live="polite"></p>
+  </section>
+
+  <section aria-labelledby="h-files">
+    <div class="head"><h2 id="h-files">Files from laptop</h2><span id="fcount"></span></div>
+    <p id="fempty" class="empty" hidden></p>
+    <ul id="files"></ul>
   </section>
 
   <section aria-labelledby="h-hist">

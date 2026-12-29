@@ -46,6 +46,20 @@ compositor, for example
 
 `pasteway pause`, `resume` and `toggle` switch auto-push off and on.
 
+**Files to the phone:** `pasteway send FILE...` queues files, or copy files in the file
+manager and run `pasteway send` with no arguments. They appear under "Files from
+laptop" on the phone page at once, with a download button and a remove button. Files
+wait in `$XDG_RUNTIME_DIR/pasteway-outbox` (memory-backed, mode 600, gone at logout),
+up to 100 MiB each, 300 MiB in total, and expire after 24 hours.
+
+**Media to the laptop:** a POST to `/send` with an `image/*`, `video/*`, `audio/*` or
+`application/pdf` content type goes to the clipboard as that type (up to 20 MiB).
+Anything else is treated as text.
+
+`tools/http_shortcuts_export.py` writes an import file for the HTTP Shortcuts app
+(Android) so its Share menu can send text to the laptop. The file holds the token,
+so it is written outside the repository with mode 600.
+
 Environment: `PASTEWAY_BIND` (address to bind, default `tailscale ip -4`),
 `PASTEWAY_PORT` (default 8443).
 

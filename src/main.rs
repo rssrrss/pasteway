@@ -6,6 +6,7 @@
 //!   pasteway pause    stop auto-push until `pasteway resume`
 //!   pasteway resume
 //!   pasteway toggle   pause/resume with a notification
+//!   pasteway send FILE...   queue files for the phone to download
 
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -19,7 +20,11 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 use tiny_http::{Header, Method, Request, Response, Server, SslConfig};
 
-const MAX: usize = 1 << 20; // bytes per item
+const MAX: usize = 1 << 20; // bytes per text item
+const MAX_MEDIA: usize = 20 << 20; // bytes per image, video, audio or pdf
+const MAX_FILE: u64 = 100 << 20; // bytes per file sent to the phone
+const MAX_OUTBOX: u64 = 300 << 20; // bytes waiting for the phone, in total
+const FILE_TTL: u64 = 24 * 3600; // seconds a file waits before it is dropped
 const WAIT: Duration = Duration::from_secs(25);
 
 const INDEX: &str = include_str!("../web/index.html");
@@ -32,6 +37,7 @@ const ICON_512: &[u8] = include_bytes!("../web/icon-512.png");
 struct Latest {
     seq: u64,
     text: String,
+    fseq: u64, // moves when the set of files waiting for the phone changes
 }
 
 struct Shared {
@@ -198,10 +204,38 @@ fn clip_get() -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
+/// Media the laptop clipboard can carry as-is. Anything else posted to /send is treated as text.
+fn is_media(content_type: &str) -> bool {
+    let t = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let ok_chars = t.bytes().all(|b| b.is_ascii_alphanumeric() || b"/.+-_".contains(&b));
+    ok_chars && (["image/", "video/", "audio/"].iter().any(|p| t.starts_with(p)) || t == "application/pdf")
+}
+
+/// The type of common files by their first bytes, for uploads that arrive without a useful type.
+fn sniff_media(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if b.starts_with(b"%PDF-") {
+        Some("application/pdf")
+    } else {
+        None
+    }
+}
+
 fn clip_set(text: &str) -> bool {
+    clip_set_bytes(text.as_bytes(), "text/plain;charset=utf-8")
+}
+
+fn clip_set_bytes(data: &[u8], mime: &str) -> bool {
     // wl-copy forks into the background, so do not wait on its stdout
     let Ok(mut child) = Command::new("wl-copy")
-        .args(["--type", "text/plain;charset=utf-8"])
+        .args(["--type", mime])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -210,7 +244,7 @@ fn clip_set(text: &str) -> bool {
         return false;
     };
     if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(text.as_bytes()).is_err() {
+        if stdin.write_all(data).is_err() {
             return false;
         }
     }
@@ -239,6 +273,114 @@ fn is_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Files waiting for the phone. Kept under the runtime dir (memory-backed, gone at logout).
+fn outbox_dir() -> PathBuf {
+    env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(conf_dir).join("pasteway-outbox")
+}
+
+struct OutFile {
+    name: String,
+    size: u64,
+    age: u64,
+}
+
+/// Newest first; drops expired files.
+fn list_files() -> Vec<OutFile> {
+    let now = std::time::SystemTime::now();
+    let mut out = Vec::new();
+    for e in fs::read_dir(outbox_dir()).into_iter().flatten().flatten() {
+        let (Ok(meta), Ok(name)) = (e.metadata(), e.file_name().into_string()) else { continue };
+        if !meta.is_file() || name.starts_with('.') {
+            continue;
+        }
+        let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).map_or(0, |d| d.as_secs());
+        if age > FILE_TTL {
+            let _ = fs::remove_file(e.path());
+            continue;
+        }
+        out.push(OutFile { name, size: meta.len(), age });
+    }
+    out.sort_by_key(|f| f.age);
+    out
+}
+
+fn files_json() -> serde_json::Value {
+    list_files().iter().map(|f| json!({ "name": f.name, "size": f.size, "age": f.age })).collect::<Vec<_>>().into()
+}
+
+fn pct_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            out.push(u8::from_str_radix(s.get(i + 1..i + 3)?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn pct_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+/// `pasteway send [FILE...]`: queue files for the phone. With no arguments it takes the files
+/// that are copied in the file manager (the clipboard's text/uri-list).
+fn send_files(args: Vec<String>) {
+    let mut paths: Vec<PathBuf> = args.into_iter().map(PathBuf::from).collect();
+    if paths.is_empty() {
+        let list = run("wl-paste", &["--type", "text/uri-list"], None).unwrap_or_default();
+        paths = String::from_utf8_lossy(&list)
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("file://"))
+            .filter_map(pct_decode)
+            .map(PathBuf::from)
+            .collect();
+        if paths.is_empty() {
+            die("usage: pasteway send FILE... (or copy files in the file manager first)");
+        }
+    }
+    let dir = outbox_dir();
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap_or_else(|e| die(&e.to_string()));
+    let mut total: u64 = list_files().iter().map(|f| f.size).sum();
+    for p in paths {
+        let Ok(meta) = fs::metadata(&p) else { eprintln!("pasteway: cannot read {}", p.display()); continue };
+        let Some(name) = p.file_name().and_then(|n| n.to_str()).map(|n| n.trim_start_matches('.').to_string()).filter(|n| !n.is_empty()) else {
+            eprintln!("pasteway: skipping {}", p.display());
+            continue;
+        };
+        if !meta.is_file() {
+            eprintln!("pasteway: {} is not a regular file", p.display());
+        } else if meta.len() > MAX_FILE {
+            eprintln!("pasteway: {name} is larger than {} MiB", MAX_FILE >> 20);
+        } else if total + meta.len() > MAX_OUTBOX {
+            eprintln!("pasteway: the outbox is full ({} MiB), remove files on the phone first", MAX_OUTBOX >> 20);
+        } else {
+            // never overwrite: name, name-1, name-2 ...
+            let mut dest = dir.join(&name);
+            let mut n = 0;
+            while dest.exists() {
+                n += 1;
+                dest = dir.join(format!("{n}-{name}"));
+            }
+            match fs::copy(&p, &dest) {
+                Ok(_) => {
+                    let _ = fs::set_permissions(&dest, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+                    total += meta.len();
+                    println!("queued {} ({} KB)", dest.file_name().unwrap().to_string_lossy(), meta.len().div_ceil(1024));
+                }
+                Err(e) => eprintln!("pasteway: {name}: {e}"),
+            }
+        }
+    }
+}
+
 fn publish(sh: &Shared, text: String) {
     let mut l = sh.latest.lock().unwrap();
     l.seq += 1;
@@ -249,8 +391,17 @@ fn publish(sh: &Shared, text: String) {
 /// Auto-push: poll the clipboard, publish new text.
 fn watch(sh: Arc<Shared>) {
     let mut last = clip_get(); // whatever is already copied at startup is not pushed
+    let mut files_sig: Vec<(String, u64)> = list_files().into_iter().map(|f| (f.name, f.size)).collect();
     loop {
         thread::sleep(Duration::from_millis(700));
+        // files queued with `pasteway send` appear on the phone without waiting for a pull
+        let sig: Vec<(String, u64)> = list_files().into_iter().map(|f| (f.name, f.size)).collect();
+        if sig != files_sig {
+            files_sig = sig;
+            let mut l = sh.latest.lock().unwrap();
+            l.fseq += 1;
+            sh.cond.notify_all();
+        }
         if paused_flag().exists() {
             continue;
         }
@@ -292,7 +443,7 @@ fn authed(sh: &Shared, rq: &Request) -> bool {
 }
 
 fn latest_json(l: &Latest) -> String {
-    json!({ "seq": l.seq, "text": l.text }).to_string()
+    json!({ "seq": l.seq, "text": l.text, "fseq": l.fseq }).to_string()
 }
 
 fn handle(sh: &Shared, mut rq: Request) {
@@ -320,40 +471,108 @@ fn handle(sh: &Shared, mut rq: Request) {
                 (l.seq, l.text.clone())
             };
             // history() runs outside the lock
-            let body = json!({ "seq": seq, "text": text, "items": history() });
+            let body = json!({ "seq": seq, "text": text, "items": history(), "files": files_json() });
             reply(rq, 200, "application/json", body.to_string())
         }
         (Method::Get, p) if p.starts_with("/item/") && is_id(&p[6..]) => match entry(&p[6..]) {
             Some(t) => reply(rq, 200, "text/plain; charset=utf-8", t),
             None => reply(rq, 404, "text/plain", ""),
         },
+        (Method::Get, "/files") => reply(rq, 200, "application/json", files_json().to_string()),
+        (Method::Get, p) if p.starts_with("/file/") => {
+            // only names that are listed in the outbox are served, never a path built from the request
+            let want = pct_decode(&p[6..]).unwrap_or_default();
+            let Some(f) = list_files().into_iter().find(|f| f.name == want) else {
+                return reply(rq, 404, "text/plain", "no such file");
+            };
+            let Ok(file) = fs::File::open(outbox_dir().join(&f.name)) else {
+                return reply(rq, 404, "text/plain", "no such file");
+            };
+            let r = Response::from_file(file)
+                .with_header(header("Content-Type", "application/octet-stream"))
+                .with_header(header("Content-Disposition", &format!("attachment; filename*=UTF-8''{}", pct_encode(&f.name))))
+                .with_header(header("Cache-Control", "no-store"))
+                .with_header(header("X-Content-Type-Options", "nosniff"));
+            let _ = rq.respond(r);
+        }
         (Method::Get, "/wait") => {
             // long poll: answer once the sequence moves past ?seq=N, or after WAIT
             let seen: Option<u64> = query
                 .split('&')
                 .find_map(|kv| kv.strip_prefix("seq="))
                 .and_then(|v| v.parse().ok());
+            let seen_files: Option<u64> = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("fseq="))
+                .and_then(|v| v.parse().ok());
             let guard = sh.latest.lock().unwrap();
             // no seq: answer at once with the current one
-            let (l, _) = sh.cond.wait_timeout_while(guard, WAIT, |l| seen == Some(l.seq)).unwrap();
+            let (l, _) = sh
+                .cond
+                .wait_timeout_while(guard, WAIT, |l| seen == Some(l.seq) && seen_files.is_none_or(|f| f == l.fseq))
+                .unwrap();
             let body = latest_json(&l);
             drop(l);
             reply(rq, 200, "application/json", body)
         }
-        (Method::Post, "/send" | "/delete") => {
+        (Method::Post, "/rmfile") => {
             let mut body = Vec::new();
-            let _ = rq.as_reader().take(MAX as u64 + 1).read_to_end(&mut body);
-            if body.is_empty() {
-                return reply(rq, 400, "text/plain", "");
+            let _ = rq.as_reader().take(1024).read_to_end(&mut body);
+            let want = String::from_utf8_lossy(&body).into_owned();
+            match list_files().into_iter().find(|f| f.name == want) {
+                Some(f) => {
+                    let _ = fs::remove_file(outbox_dir().join(&f.name));
+                    reply(rq, 204, "text/plain", "")
+                }
+                None => reply(rq, 404, "text/plain", "no such file"),
             }
-            if body.len() > MAX {
-                return reply(rq, 413, "text/plain", "");
+        }
+        (Method::Post, "/send" | "/delete") => {
+            let ctype = rq
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Content-Type"))
+                .map(|h| h.value.as_str().to_string())
+                .unwrap_or_default();
+            let mut media = path == "/send" && is_media(&ctype);
+            // a file shortcut may label its body "text/plain" or "application/octet-stream", so
+            // /send reads up to the media limit and decides from the bytes
+            let cap = if path == "/send" { MAX_MEDIA } else { MAX };
+            let mut body = Vec::new();
+            let _ = rq.as_reader().take(cap as u64 + 1).read_to_end(&mut body);
+            if body.is_empty() {
+                return reply(rq, 400, "text/plain", "empty body: send the text or file as the raw request body");
+            }
+            if body.len() > cap {
+                return reply(rq, 413, "text/plain", if path == "/send" { "file is larger than 20 MiB" } else { "body is too large" });
+            }
+            let mut mime = ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            if path == "/send" && !media && std::str::from_utf8(&body).is_err() {
+                match sniff_media(&body) {
+                    Some(m) => {
+                        mime = m.to_string();
+                        media = true;
+                    }
+                    None => return reply(rq, 415, "text/plain", "binary body: send it with an image, video, audio or pdf content type"),
+                }
+            }
+            if path == "/send" && !media && body.len() > MAX {
+                return reply(rq, 413, "text/plain", "text is larger than 1 MiB");
+            }
+            if media {
+                // images and files go straight to the clipboard with their own type; they are not
+                // pushed to other pages, which only show text
+                if !clip_set_bytes(&body, &mime) {
+                    return reply(rq, 500, "text/plain", "");
+                }
+                notify(&format!("received {mime} ({} KB) from phone", body.len().div_ceil(1024)));
+                return reply(rq, 204, "text/plain", "");
             }
             let text = String::from_utf8_lossy(&body).into_owned();
             if path == "/delete" {
                 // body is a cliphist id; same entry clipmenu would show
                 if !is_id(&text) {
-                    return reply(rq, 400, "text/plain", "");
+                    return reply(rq, 400, "text/plain", "body must be a numeric cliphist id");
                 }
                 let _ = run("cliphist", &["delete"], Some(format!("{text}\t").as_bytes()));
                 return reply(rq, 204, "text/plain", "");
@@ -427,7 +646,7 @@ fn serve() {
     let ip = host();
     let server = Server::https((ip.as_str(), port()), tls).unwrap_or_else(|e| die(&format!("listen: {e}")));
     let sh = Arc::new(Shared {
-        latest: Mutex::new(Latest { seq: 0, text: String::new() }),
+        latest: Mutex::new(Latest { seq: 0, text: String::new(), fseq: 0 }),
         cond: Condvar::new(),
         token: token(),
     });
@@ -451,6 +670,7 @@ fn main() {
         Some("resume") => {
             let _ = fs::remove_file(paused_flag());
         }
+        Some("send") => send_files(env::args().skip(2).collect()),
         Some("toggle") => {
             let f = paused_flag();
             if f.exists() {
@@ -462,7 +682,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("usage: pasteway init|serve|url|pause|resume|toggle");
+            eprintln!("usage: pasteway init|serve|url|pause|resume|toggle|send");
             process::exit(2);
         }
     }
@@ -471,6 +691,41 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_types() {
+        assert!(is_media("image/png"));
+        assert!(is_media("Image/JPEG; charset=binary"));
+        assert!(is_media("application/pdf"));
+        assert!(is_media("video/mp4"));
+        // text, forms and unknown types keep the text path
+        assert!(!is_media("text/plain"));
+        assert!(!is_media("application/x-www-form-urlencoded"));
+        assert!(!is_media("application/octet-stream"));
+        assert!(!is_media(""));
+        assert!(!is_media("image/png\n--type x"));
+    }
+
+    #[test]
+    fn percent_coding() {
+        assert_eq!(pct_decode("a%20b%2Fc").as_deref(), Some("a b/c"));
+        assert_eq!(pct_decode("%zz"), None);
+        assert_eq!(pct_decode("%4"), None);
+        assert_eq!(pct_encode("my file (1).txt"), "my%20file%20%281%29.txt");
+        assert_eq!(pct_decode(&pct_encode("naïve é.txt")).as_deref(), Some("naïve é.txt"));
+    }
+
+    #[test]
+    fn sniffing() {
+        assert_eq!(sniff_media(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
+        assert_eq!(sniff_media(&[0xFF, 0xD8, 0xFF, 0xE0, 0]), Some("image/jpeg"));
+        assert_eq!(sniff_media(b"GIF89a.."), Some("image/gif"));
+        assert_eq!(sniff_media(b"RIFF\x10\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(sniff_media(b"%PDF-1.7"), Some("application/pdf"));
+        assert_eq!(sniff_media(b"RIFF\x10\0\0\0WAVEfmt "), None);
+        assert_eq!(sniff_media(b"hello"), None);
+        assert_eq!(sniff_media(b""), None);
+    }
 
     #[test]
     fn lengths() {

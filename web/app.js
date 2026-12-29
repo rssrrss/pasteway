@@ -13,9 +13,25 @@ const auth = () => ({ Authorization: "Bearer " + tok() });
 // square-capped strokes to match the sharp corners
 const ICON = {
   copy: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12"/><path d="M4 16V4h12"/></svg>',
+  open: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4L10 14M18 14v6H4V6h6"/></svg>',
+  download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M6 10l6 6 6-6M4 20h16"/></svg>',
   done: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12l5 5L20 6"/></svg>',
   trash: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7v13h12V7M10 11v6M14 11v6"/></svg>',
 };
+
+// a link is a single http(s) URL with nothing else around it
+const linkOf = t => {
+  const s = (t || "").trim();
+  if (!s || /\s/.test(s)) return null;
+  try { const u = new URL(s); return /^https?:$/.test(u.protocol) ? u.href : null; } catch { return null; }
+};
+function syncOpen() {
+  const l = linkOf($("box").value);
+  $("open-box").hidden = !l;
+  if (l) $("open-box").href = l;
+}
+const setBox = text => { $("box").value = text; syncOpen(); };
+$("box").addEventListener("input", syncOpen);
 
 const copy = async text => {
   try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
@@ -90,13 +106,15 @@ function row(t) {
   txt.type = "button";
   txt.className = "txt";
   txt.setAttribute("aria-expanded", "false");
-  hl(txt, t.text);
+  const label = document.createElement("span"); // the clamp sits on this, so padding cannot show a fourth line
+  txt.append(label);
+  hl(label, t.text);
   txt.onclick = async () => { // tap the text to show the full entry, tap again to fold it
     if (txt.getAttribute("aria-expanded") === "true") {
       txt.setAttribute("aria-expanded", "false");
-      return hl(txt, t.text);
+      return hl(label, t.text);
     }
-    try { hl(txt, await fullText(t.id)); txt.setAttribute("aria-expanded", "true"); }
+    try { hl(label, await fullText(t.id)); txt.setAttribute("aria-expanded", "true"); }
     catch (e) { msg(netError(e)); }
   };
 
@@ -108,7 +126,7 @@ function row(t) {
   cp.onclick = busy(cp, async () => {
     try {
       const text = await fullText(t.id);
-      $("box").value = text;
+      setBox(text);
       if (!await copy(text)) return msg("Chrome blocked the copy, tap again");
       msg("Copied to phone clipboard");
       cp.innerHTML = ICON.done;
@@ -145,8 +163,107 @@ function row(t) {
   const acts = document.createElement("div");
   acts.className = "row-actions";
   acts.append(cp, rm);
-  li.append(txt, acts);
+
+  const main = document.createElement("div");
+  main.className = "main";
+  main.append(txt);
+  // previews end in an ellipsis when cliphist cut them, so the full text decides
+  const p = t.text.trim();
+  if (/^https?:\/\/\S+$/i.test(p)) {
+    const cut = p.endsWith("\u2026");
+    const open = document.createElement("a");
+    open.className = "open";
+    open.target = "_blank";
+    open.rel = "noopener noreferrer";
+    open.href = cut ? "#" : (linkOf(p) || "#");
+    open.setAttribute("aria-label", "Open link in browser");
+    open.innerHTML = ICON.open + "Open link";
+    if (cut) open.onclick = async e => {
+      e.preventDefault();
+      try {
+        const l = linkOf(await fullText(t.id));
+        if (l) window.open(l, "_blank", "noopener,noreferrer"); else msg("That entry is not a single link");
+      } catch (err) { msg(netError(err)); }
+    };
+    main.append(open);
+  }
+  li.append(main, acts);
   return li;
+}
+
+// ---- files queued on the laptop with `pasteway send`
+let files = [];
+const size = n => n < 1024 ? `${n} B` : n < 1 << 20 ? `${Math.ceil(n / 1024)} KB` : `${(n / (1 << 20)).toFixed(1)} MB`;
+const ago = s => s < 90 ? "just now" : s < 5400 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`;
+
+async function download(f) {
+  try {
+    const r = await fetch("/file/" + encodeURIComponent(f.name), { headers: auth() });
+    if (!r.ok) return msg(`Download failed (${r.status})`);
+    const url = URL.createObjectURL(await r.blob());
+    const a = document.createElement("a");
+    a.href = url; a.download = f.name;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 15000);
+    msg(`Downloading ${f.name}`);
+  } catch (e) { msg(netError(e)); }
+}
+
+function fileRow(f) {
+  const li = document.createElement("li");
+  const main = document.createElement("div");
+  main.className = "main";
+  const name = document.createElement("span");
+  name.className = "fname";
+  name.textContent = f.name;
+  const meta = document.createElement("span");
+  meta.className = "fmeta";
+  meta.textContent = `${size(f.size)}, ${ago(f.age)}`;
+  main.append(name, meta);
+
+  const dl = document.createElement("button");
+  dl.type = "button";
+  dl.className = "ic";
+  dl.setAttribute("aria-label", `Download ${f.name}`);
+  dl.innerHTML = ICON.download;
+  dl.onclick = busy(dl, () => download(f));
+
+  const rm = document.createElement("button");
+  rm.type = "button";
+  rm.className = "ic del";
+  const idle = () => { rm.classList.remove("armed"); rm.innerHTML = ICON.trash; rm.setAttribute("aria-label", `Remove ${f.name} from the laptop outbox`); };
+  idle();
+  let timer;
+  rm.onclick = busy(rm, async () => {
+    if (!rm.classList.contains("armed")) {
+      rm.classList.add("armed");
+      rm.textContent = "Remove?";
+      timer = setTimeout(idle, 3000);
+      return;
+    }
+    clearTimeout(timer);
+    try {
+      const r = await fetch("/rmfile", { method: "POST", headers: auth(), body: f.name });
+      if (!r.ok) { idle(); return msg(`Remove failed (${r.status})`); }
+      files = files.filter(x => x.name !== f.name);
+      renderFiles();
+      msg("Removed from the laptop outbox");
+    } catch (e) { idle(); msg(netError(e)); }
+  });
+
+  const acts = document.createElement("div");
+  acts.className = "row-actions";
+  acts.append(dl, rm);
+  li.append(main, acts);
+  return li;
+}
+
+function renderFiles() {
+  $("fcount").textContent = loaded ? `${files.length} waiting` : "";
+  $("files").replaceChildren(...files.map(fileRow));
+  const e = $("fempty");
+  e.textContent = !loaded ? "" : files.length ? "" : "No files waiting. On the laptop run `pasteway send FILE`.";
+  e.hidden = !e.textContent;
 }
 
 function render() {
@@ -171,8 +288,9 @@ async function refresh() {
       ? "Not paired. Open the pairing URL printed by `pasteway url`."
       : `Could not load history (${r.status}).`);
     const d = await r.json();
-    all = d.items; loaded = true; loadError = "";
+    all = d.items; files = d.files || []; loaded = true; loadError = "";
     render();
+    renderFiles();
     return d;
   } catch (e) {
     if (!loaded) loadError = netError(e);
@@ -188,15 +306,29 @@ async function pull() {
   if (!d || !d.items.length) return;
   try {
     const text = await fullText(d.items[0].id);
-    $("box").value = text;
+    setBox(text);
     msg(await copy(text) ? "Pulled and copied to phone clipboard" : "Pulled. Tap a copy icon to copy.");
   } catch (e) { msg(netError(e)); }
 }
 
 $("pull").onclick = busy($("pull"), pull);
 $("send").onclick = busy($("send"), () => send($("box").value));
+// images (and other media) go to the laptop clipboard with their own type
+async function sendBlob(blob, type) {
+  try {
+    const r = await fetch("/send", { method: "POST", headers: { ...auth(), "Content-Type": type }, body: blob });
+    msg(r.ok ? `Sent ${type.split("/")[0]} (${Math.ceil(blob.size / 1024)} KB) to laptop clipboard`
+      : r.status === 413 ? "That file is larger than 20 MiB" : `Send failed (${r.status})`);
+  } catch (e) { msg(netError(e)); }
+}
 $("paste").onclick = busy($("paste"), async () => {
-  try { const t = await navigator.clipboard.readText(); $("box").value = t; await send(t); }
+  try { // an image on the phone clipboard wins over text
+    for (const item of await navigator.clipboard.read()) {
+      const type = item.types.find(t => t.startsWith("image/"));
+      if (type) return await sendBlob(await item.getType(type), type);
+    }
+  } catch { /* fall through to text */ }
+  try { const t = await navigator.clipboard.readText(); setBox(t); await send(t); }
   catch { msg("Chrome blocked reading the clipboard"); }
 });
 document.addEventListener("visibilitychange", () => {
@@ -219,21 +351,26 @@ if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").cat
 
 // auto-push from Linux: long poll, each answer arrives when the sequence moves on
 async function listen() {
-  let seq = null;
+  let seq = null, fseq = null;
   for (;;) {
     try {
-      const r = await fetch("/wait" + (seq === null ? "" : "?seq=" + seq), { headers: auth() });
+      const r = await fetch("/wait" + (seq === null ? "" : `?seq=${seq}&fseq=${fseq}`), { headers: auth() });
       if (!r.ok) return conn("err", `Not paired (${r.status})`);
       const d = await r.json();
       conn("ok", "Connected");
       // the first answer only learns the current sequence; later ones are new copies
       if (seq !== null && d.seq !== seq && d.text === sentText) sentText = null;
       else if (seq !== null && d.seq !== seq) {
-        $("box").value = d.text;
+        setBox(d.text);
         msg(await copy(d.text) ? "Received and copied to phone clipboard" : "Received. Tap Pull to copy.");
         refresh();
       }
+      if (fseq !== null && d.fseq !== fseq) {
+        const before = files.length;
+        refresh().then(() => { if (files.length > before) msg("New file from the laptop"); });
+      }
       seq = d.seq;
+      fseq = d.fseq;
     } catch {
       conn("warn", "Reconnecting");
       await new Promise(r => setTimeout(r, 2000));
@@ -248,7 +385,7 @@ async function listen() {
   const shared = ["text", "url"].map(k => (q.get(k) || "").trim()).filter(Boolean);
   if (!shared.length && q.get("title")) shared.push(q.get("title").trim());
   if (shared.length) {
-    $("box").value = [...new Set(shared)].join("\n");
+    setBox([...new Set(shared)].join("\n"));
     history.replaceState(null, "", "/");
     msg("Shared text is in the box. Tap Send text to put it on the laptop.");
   }

@@ -1,3 +1,4 @@
 #!/bin/sh
 # stand-in for wl-paste
-if [ "$1" = "--list-types" ]; then echo text/plain; else cat "$PASTEWAY_DEMO_DIR/clip"; fi
+D="$PASTEWAY_DEMO_DIR"
+if [ "$1" = "--list-types" ]; then cat "$D/cliptype" 2>/dev/null || echo text/plain; else cat "$D/clip"; fi
