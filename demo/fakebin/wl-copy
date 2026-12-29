@@ -1,0 +1,6 @@
+#!/bin/sh
+# stand-in for wl-copy: sets the clipboard and records it in the demo history
+D="$PASTEWAY_DEMO_DIR"; t=$(cat)
+printf '%s' "$t" > "$D/clip"
+id=$(( $(head -1 "$D/hist" | cut -f1) + 1 ))
+{ printf '%s\t%s\n' "$id" "$t"; cat "$D/hist"; } > "$D/hist.new"; mv "$D/hist.new" "$D/hist"

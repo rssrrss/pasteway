@@ -1,0 +1,18 @@
+[package]
+name = "pasteway"
+version = "0.1.0"
+edition = "2021"
+description = "Share the Wayland clipboard with a phone over HTTPS"
+
+[dependencies]
+tiny_http = { version = "0.12", features = ["ssl-rustls"] }
+rcgen = "0.13"
+time = "0.3"
+serde_json = "1"
+subtle = "2"
+getrandom = "0.2"
+base64 = "0.22"
+
+[profile.release]
+strip = true
+lto = true

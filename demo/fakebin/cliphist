@@ -1,0 +1,8 @@
+#!/bin/sh
+# stand-in for cliphist: history lives in $PASTEWAY_DEMO_DIR/hist as "id<TAB>text", newest first
+H="$PASTEWAY_DEMO_DIR/hist"; T=$(printf '\t')
+case "$1" in
+list) cat "$H";;
+decode) read -r l; id=${l%%"$T"*}; awk -F'\t' -v id="$id" '$1==id{print substr($0,length($1)+2)}' "$H" | tr -d '\n';;
+delete) read -r l; id=${l%%"$T"*}; grep -v "^$id$T" "$H" > "$H.tmp"; mv "$H.tmp" "$H";;
+esac
