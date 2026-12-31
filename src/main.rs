@@ -559,9 +559,18 @@ fn handle(sh: &Shared, mut rq: Request) {
             if path == "/send" && !media && body.len() > MAX {
                 return reply(rq, 413, "text/plain", "text is larger than 1 MiB");
             }
+            if path == "/send" {
+                eprintln!("send: type={} bytes={} media={media}", if mime.is_empty() { "-" } else { &mime }, body.len());
+            }
             if media {
                 // images and files go straight to the clipboard with their own type; they are not
                 // pushed to other pages, which only show text
+                if ["image/jpeg", "image/webp", "image/gif"].contains(&mime.as_str()) {
+                    if let Some(png) = run("magick", &["-[0]", "png:-"], Some(&body)) {
+                        body = png;
+                        mime = "image/png".to_string();
+                    }
+                }
                 if !clip_set_bytes(&body, &mime) {
                     return reply(rq, 500, "text/plain", "");
                 }
